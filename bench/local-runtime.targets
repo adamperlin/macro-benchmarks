@@ -20,4 +20,24 @@
   <PropertyGroup Condition="'$(LocalMonoWebAssemblySdkDir)' != ''">
     <AfterMicrosoftNETSdkTargets>$(AfterMicrosoftNETSdkTargets);$(MSBuildThisFileDirectory)local-mono-aot.targets</AfterMicrosoftNETSdkTargets>
   </PropertyGroup>
+
+  <!-- Run before Webcil staging, resource hashing, fingerprinting, and compression. -->
+  <Target Name="ProcessLocalCompositeR2R"
+          AfterTargets="CreateReadyToRunImages"
+          DependsOnTargets="_WasmCoreClrSelectR2RDirectories"
+          Condition="'$(LocalR2RModuleEvidencePath)' != '' and '$(RuntimeFlavor)' == 'CoreCLR' and '$(PublishReadyToRunComposite)' == 'true'">
+    <!-- Select generated owner/component outputs, not native runtime or arbitrary published WASM files. -->
+    <ItemGroup>
+      <_LocalR2RModule Include="@(_ReadyToRunCompileList->'%(OutputR2RImage)')" />
+      <_LocalR2RModule Include="@(_ReadyToRunCompositeBuildInput->'$(_WasmPublishR2RDir)%(FileName).wasm');@(_ReadyToRunCompositeUnrootedBuildInput->'$(_WasmPublishR2RDir)%(FileName).wasm')" />
+    </ItemGroup>
+    <!-- Build items can overlap; process each generated module only once. -->
+    <RemoveDuplicates Inputs="@(_LocalR2RModule)">
+      <Output TaskParameter="Filtered" ItemName="_LocalUniqueR2RModule" />
+    </RemoveDuplicates>
+    <Error Condition="'@(_LocalUniqueR2RModule)' == ''" Text="No composite R2R outputs were found for the experiment." />
+    <!-- Pass the exact selection through a file rather than a shell-expanded list. -->
+    <WriteLinesToFile File="$(LocalR2RModuleEvidencePath).inputs" Lines="@(_LocalUniqueR2RModule)" Overwrite="true" />
+    <Exec Command="&quot;$(LocalR2RNodePath)&quot; &quot;$(MSBuildThisFileDirectory)r2r-locals.mjs&quot; &quot;$(LocalR2RProcessing)&quot; &quot;$(_WasmPublishR2RDir.TrimEnd('\/'))&quot; &quot;$(LocalR2RModuleEvidencePath).inputs&quot; &quot;$(LocalR2RWasmOptPath)&quot; &quot;$(LocalR2RModuleEvidencePath)&quot;" />
+  </Target>
 </Project>

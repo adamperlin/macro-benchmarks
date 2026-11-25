@@ -4,7 +4,45 @@ import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { discover, findPackage, localPublicSources, nugetConfig, parseOptions, provenance, xmlEscape } from '../../bench/local-runtime.mjs';
+import { discover, findPackage, localPublicSources, nugetConfig, parseOptions, provenance, selectTar, xmlEscape } from '../../bench/local-runtime.mjs';
+
+test('archive selection keeps tar when it supports ZIP and falls back to bsdtar otherwise', async () => {
+    for (const supported of ['tar', 'bsdtar']) {
+        const checked = [];
+        const selected = await selectTar({
+            env: {},
+            checkTar: async command => {
+                checked.push(command);
+                return { ok: command === supported, detail: 'cannot read ZIP' };
+            },
+        });
+        assert.equal(selected, supported);
+        assert.deepEqual(checked, supported === 'tar' ? ['tar'] : ['tar', 'bsdtar']);
+    }
+});
+
+test('archive selection honors BENCH_TAR without silently replacing an invalid override', async () => {
+    for (const ok of [true, false]) {
+        const checked = [];
+        const selection = selectTar({
+            env: { BENCH_TAR: '/custom/tar' },
+            checkTar: async command => {
+                checked.push(command);
+                return { ok, detail: 'override cannot read ZIP' };
+            },
+        });
+        if (ok) assert.equal(await selection, '/custom/tar');
+        else await assert.rejects(selection, /\/custom\/tar: override cannot read ZIP/);
+        assert.deepEqual(checked, ['/custom/tar']);
+    }
+});
+
+test('archive selection explains how to fix missing ZIP support', async () => {
+    await assert.rejects(selectTar({
+        env: {},
+        checkTar: async command => ({ ok: false, detail: `${command} unavailable` }),
+    }), /tar: tar unavailable\nbsdtar: bsdtar unavailable\nInstall bsdtar.*BENCH_TAR/);
+});
 
 async function fixture(t) {
     const root = await mkdtemp(join(tmpdir(), 'local-runtime-test-'));
@@ -43,6 +81,17 @@ test('measurement options are forwarded only when requested', () => {
     const args = ['--runtime-repo', '/runtime', '--measure', '--', '--warm-runs', '2', '--profile', 'desktop'];
     assert.deepEqual(parseOptions(args).measureArgs, args.slice(4));
     assert.throws(() => parseOptions(['--runtime-repo', '/runtime', '--', '--warm-runs', '2']), /require --measure/);
+});
+
+test('R2R optimization options are opt-in and limited to CoreCLR composite', () => {
+    const args = ['--runtime-repo', '/runtime', '--variant', 'composite'];
+    assert.equal(parseOptions([...args, '--r2r-wasm-opt', 'coalesce-locals']).variant, 'composite');
+    assert.equal(parseOptions([...args, '--record-r2r-modules'])['record-r2r-modules'], true);
+    assert.throws(() => parseOptions([...args, '--r2r-wasm-opt', 'O2']), /only supports/);
+    assert.throws(() => parseOptions([...args, '--wasm-opt', '/tool']), /requires --r2r/);
+    assert.throws(() => parseOptions(['--runtime-repo', '/runtime', '--variant', 'r2r',
+        '--r2r-wasm-opt', 'coalesce-locals']), /requires CoreCLR composite/);
+    assert.equal(parseOptions(args)['r2r-wasm-opt'], undefined);
 });
 
 test('public feed exclusions are explicit and repeatable, with unsafe separator values rejected', () => {

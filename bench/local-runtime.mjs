@@ -7,6 +7,8 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { runCommand } from './local-command.mjs';
+import { probeTar } from './local-prerequisites.mjs';
+import { discoverOptimizer } from './r2r-locals.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeIds = {
@@ -35,6 +37,9 @@ node bench/local-runtime.mjs --runtime-repo <path> [options] [-- <measurement op
   --exclude-source <name>              Explicitly omit a public NuGet source from repo NuGet.config (repeatable)
   --runtime-commit <sha>               Provenance for an artifact stand-in without a git checkout
   --label <name>                       Output prefix (default: local-havit)
+  --r2r-wasm-opt coalesce-locals        Optimize generated CoreCLR composite modules before publishing
+  --wasm-opt <executable>               Override the provisioned optimizer (requires --r2r-wasm-opt)
+  --record-r2r-modules                 Record unoptimized composite module evidence for a matched control
   --measure                           Run existing measure stage after publishing
   --help                              Show this help
 
@@ -42,6 +47,19 @@ Measure options after -- are passed to the helper (e.g. --cold-runs 3 --warm-run
 The local helper also supports --system-chrome (installed Google Chrome; no browser download).
 Each invocation creates a fresh artifacts/local-runtime/<label>-<runtime>-<variant>-*/ run.
 No source build, SDK/workload installation, checkout modification, commit, or push is performed.`;
+
+export async function selectTar({ env = process.env, checkTar = probeTar } = {}) {
+    // Linux commonly ships GNU tar, which cannot read .nupkg ZIPs; libarchive's bsdtar can.
+    const candidates = env.BENCH_TAR !== undefined ? [env.BENCH_TAR] : ['tar', 'bsdtar'];
+    const failures = [];
+    for (const command of candidates) {
+        const result = await checkTar(command);
+        if (result.ok) return command;
+        failures.push(`${command}: ${result.detail}`);
+    }
+    throw new Error(`No selected archive tool can read ZIP/.nupkg archives.\n${failures.join('\n')}\n` +
+        'Install bsdtar (libarchive-tools on Debian/Ubuntu), or set BENCH_TAR to a ZIP-capable tar executable.');
+}
 
 export function normalizeVariant(variant, runtime) {
     if (variant === 'r2r') {
@@ -73,6 +91,9 @@ export function parseOptions(args) {
             'exclude-source': { type: 'string', multiple: true },
             'runtime-commit': { type: 'string' },
             label: { type: 'string', default: 'local-havit' },
+            'r2r-wasm-opt': { type: 'string' },
+            'wasm-opt': { type: 'string' },
+            'record-r2r-modules': { type: 'boolean', default: false },
             measure: { type: 'boolean', default: false },
             help: { type: 'boolean', default: false },
         },
@@ -97,6 +118,14 @@ export function parseOptions(args) {
     }
     if (values['use-sdk-crossgen2'] && values['crossgen2-dir']) {
         throw new Error('Choose --crossgen2-dir or --use-sdk-crossgen2, not both.');
+    }
+    if (values['r2r-wasm-opt'] !== undefined && values['r2r-wasm-opt'] !== 'coalesce-locals') {
+        throw new Error('--r2r-wasm-opt only supports coalesce-locals.');
+    }
+    if (values['wasm-opt'] && !values['r2r-wasm-opt']) throw new Error('--wasm-opt requires --r2r-wasm-opt.');
+    if ((values['r2r-wasm-opt'] || values['record-r2r-modules']) &&
+        (values.runtime !== 'coreclr' || values.variant !== 'composite')) {
+        throw new Error('R2R module processing requires CoreCLR composite.');
     }
     values.measureArgs = separator < 0 ? [] : args.slice(separator + 1);
     for (const source of values['exclude-source'] ?? []) {
@@ -271,8 +300,15 @@ export async function provenance(runtimeRepo, explicitCommit) {
 }
 
 export async function publish(options) {
-    const tar = process.env.BENCH_TAR ?? 'tar';
     const local = await discover(options);
+    // Fail on a missing/invalid optimizer before restoring or compiling the app.
+    const optimizer = options['r2r-wasm-opt']
+        ? await discoverOptimizer(local.runtimeRepo, options['wasm-opt']) : undefined;
+    let tar;
+    if (options.variant === 'composite' || (options.runtime === 'mono' && options.variant === 'aot')) {
+        tar = await selectTar();
+        console.log(`Archive tool: ${tar}`);
+    }
     const source = await provenance(local.runtimeRepo, options['runtime-commit']);
     const outputRoot = join(repoRoot, 'artifacts', 'local-runtime');
     await mkdir(outputRoot, { recursive: true });
@@ -320,6 +356,14 @@ export async function publish(options) {
         '/p:MSBuildDisableTaskHost=true', '/p:UseSharedCompilation=false',
         '-m:1', '/nr:false',
     ];
+    // Enable the pre-staging hook only for experimental publishes; ordinary publishes stay unchanged.
+    const moduleEvidencePath = optimizer || options['record-r2r-modules'] ? join(runDir, 'r2r-modules.json') : undefined;
+    if (moduleEvidencePath) common.push(
+        `/p:LocalR2RModuleEvidencePath=${moduleEvidencePath}`,
+        `/p:LocalR2RProcessing=${optimizer ? 'coalesce-locals' : 'record'}`,
+        `/p:LocalR2RWasmOptPath=${optimizer?.executable ?? '-'}`,
+        `/p:LocalR2RNodePath=${process.execPath}`,
+    );
     if (options.tfm) common.push(`/p:BenchmarkTargetFramework=${options.tfm}`);
     if (options['aspnet-version']) common.push(`/p:MicrosoftAspNetCoreVersion=${options['aspnet-version']}`);
     if (local.crossgen2Tasks) common.push(
@@ -380,10 +424,19 @@ export async function publish(options) {
         .some(name => /^Havit\.Blazor\.Documentation\.r2r(?:\.[^.]+)?\.wasm$/.test(name))) {
         throw new Error('Composite publish did not produce the Havit.Blazor.Documentation.r2r*.wasm owner image.');
     }
+    const moduleEvidence = moduleEvidencePath ? JSON.parse(await readFile(moduleEvidencePath, 'utf8')) : undefined;
+    // Ensure the build hook used the exact optimizer validated during preflight.
+    if (optimizer && JSON.stringify(moduleEvidence.optimizer) !== JSON.stringify(optimizer)) {
+        throw new Error('Optimizer identity changed between preflight and publishing.');
+    }
     const manifest = {
         runDir, repoRoot, sdkDir: local.sdkDir, dotnetBin: local.dotnetBin, buildLabel: label,
         runtime: options.runtime, preset, variant: options.variant, configuration: options.configuration,
         compileTimeMs, publishDir, integrity: await integrity(publishDir),
+        // Record the treatment separately without inventing a new runtime/preset.
+        r2rProcessing: moduleEvidencePath ? {
+            treatment: moduleEvidence.treatment, evidencePath: moduleEvidencePath,
+        } : undefined,
         sdkInfo: {
             sdkVersion, major: Number(sdkVersion.split('.')[0]), minor: Number(sdkVersion.split('.')[1]),
             patch: Number(sdkVersion.split('.')[2].split('-')[0]), channel: sdkVersion.split('.').slice(0, 2).join('.'),

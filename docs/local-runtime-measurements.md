@@ -206,6 +206,31 @@ checked. Chrome/desktop also requires successful navigation. Chrome/mobile and
 Firefox/desktop have startup measurements only; Firefox needs its Playwright
 browser installed. Use `--help` on each driver for the full option list.
 
+## Optimizing composite R2R locals during publish
+
+The local publisher can apply Binaryen's `--coalesce-locals` pass to generated
+CoreCLR composite R2R modules:
+
+```bash
+node bench/local-runtime.mjs --runtime-repo ~/dev/runtime \
+  --runtime coreclr --variant composite --r2r-wasm-opt coalesce-locals
+```
+
+This opt-in hook runs before Webcil staging, resource hashing, fingerprinting,
+and compression. It processes generated owner/component modules, not native
+runtime WASM. Ordinary publishes do not run the optimizer.
+
+The optimizer defaults to the runtime's provisioned Emscripten cache, honoring
+`EMSDK_PATH`, `DOTNET_WASM_TOOL_CACHE_DIR`, and linked-worktree cache conventions.
+Use `--wasm-opt /path/to/wasm-opt` to override it. No tools are installed.
+The helper requires fewer aggregate declared locals and unchanged function
+counts, but does not check payload preservation or prove semantic equivalence.
+
+The manifest records the treatment and the path to `r2r-modules.json`, containing
+optimizer identity, arguments, sizes, and per-function declared local counts.
+Use `--record-r2r-modules` without the optimization option to record an untreated
+control. Both options require CoreCLR composite mode.
+
 ## Manual runtime builds
 
 Use separate CoreCLR/Mono checkouts. From the appropriate checkout:
