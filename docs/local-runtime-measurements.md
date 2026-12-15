@@ -231,6 +231,84 @@ optimizer identity, arguments, sizes, and per-function declared local counts.
 Use `--record-r2r-modules` without the optimization option to record an untreated
 control. Both options require CoreCLR composite mode.
 
+## Composite R2R locals experiment
+
+Compare Havit's untreated composite modules with the same modules rewritten by
+Binaryen using only `--coalesce-locals` and required WASM feature-enablement flags:
+
+```bash
+node bench/compare-r2r-locals.mjs \
+  --runtime-repo ~/dev/runtime --system-chrome
+```
+
+This uses **already-built** CoreCLR runtime packages and Crossgen2. It never builds
+runtime sources, changes the checkout, installs tools, or uses the source-comparison
+baseline cache. Install the npm dependencies and selected browser described above.
+Omit `--system-chrome` to explicitly use installed Playwright Chromium instead.
+Missing prerequisites fail without installing or substituting anything.
+
+The optimizer defaults to the runtime's version-keyed provisioned Emscripten
+cache, honoring `EMSDK_PATH`, `DOTNET_WASM_TOOL_CACHE_DIR`, and linked-worktree
+cache conventions. Use `--wasm-opt /path/to/wasm-opt` to override it.
+
+Both arms use fresh, isolated publishes with the same SDK/packages/compiler
+options. The control is not rewritten. The treatment processes generated
+owner/component R2R modules before staging, integrity hashes, fingerprints, and
+compression; it does not process native-runtime WASM or arbitrary Webcil files.
+
+The runner reads the published boot configuration and counts declared
+non-parameter WASM locals directly in the actual managed modules. Both arms must
+publish the same module names, and the treatment's aggregate local count must be
+lower. Native-runtime WASM and unused intermediate stubs are excluded. No-IL
+facades published as ordinary Webcil are counted as published, not mistaken for
+their unused generated composite stubs.
+
+Neither the runner nor optimizer helper compares module/input hashes or checks
+linkage/data/custom-section preservation. Build-path and Binaryen encoding
+differences are accepted. Structural/local-count checks and real browser
+startup/walkthrough validation remain; these are not a proof of semantic
+equivalence. The existing publisher's package verification is unchanged.
+
+Defaults are four sequential rounds ordered control/treatment, treatment/control,
+control/treatment, treatment/control. Each arm/round collects 10 cold and 10 warm
+startup samples for Chrome desktop and simulated mobile, plus 10 desktop Havit
+walkthroughs. Use positive integer overrides for a smoke run:
+
+```bash
+node bench/compare-r2r-locals.mjs \
+  --runtime-repo ~/dev/runtime --system-chrome \
+  --rounds 1 --cold-runs 1 --warm-runs 1 --walkthrough-runs 1
+```
+
+`--timeout` overrides the default 60000 ms browser-operation timeout. `--help`
+lists the publisher overrides forwarded to both arms, including SDK, packages,
+Crossgen2, TFM, ASP.NET version, configuration, and explicit feed exclusions.
+
+Each run writes `artifacts/r2r-locals-comparisons/experiment-*/experiment.json`
+(schema version 1), with status, host/browser/input provenance, both publish
+manifests and module evidence, ordered per-round result paths/raw samples,
+and summaries. `--output` changes the parent directory. Failed runs retain evidence
+and report failure, not a partial successful summary. After a forced interruption,
+status may remain `running`; remove only that output parent's `.lock` directory
+after confirming no experiment is active. Do not run competing measurements,
+including experiments using different output parents.
+
+Timing summaries pool unrounded raw samples using the existing `sortedIQM`
+helper: median for at most six samples, otherwise a mean trimming `ceil(n/6)`
+from each tail. Cold download uses the median of one first-cold observation per
+arm/profile/round, not one observation per cold startup sample. Percentage changes
+are `(treatment / control - 1) * 100`; negative is lower time/size. Per-module
+sizes, local counts, and optimizer processing time are separate from app timing.
+Generated-module sizes and actual published R2R sizes are reported separately.
+Use either saved arm's manifest with the manual remeasurement command above;
+those later measurements do not update the saved experiment.
+
+Startup remains `main.mjs` to managed root initialization, not first paint;
+mobile is simulated, and cold download includes all initial resources. This
+two-arm experiment measures **Binaryen rewriting plus coalescing**, not proof
+that fewer WASM locals alone caused a speedup. Declared WASM locals are not
+browser-native registers or stack slots.
+
 ## Manual runtime builds
 
 Use separate CoreCLR/Mono checkouts. From the appropriate checkout:

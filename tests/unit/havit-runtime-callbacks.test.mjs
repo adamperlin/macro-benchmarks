@@ -5,8 +5,9 @@ import { test } from 'node:test';
 
 const source = await readFile(new URL('../../src/havit-bootstrap/wwwroot/main.mjs', import.meta.url), 'utf8');
 
-async function boot(useBuilderReady) {
+async function boot(useBuilderReady, delayImports = false) {
     let clock = 0;
+    let importsAvailable = !delayImports;
     const registrations = [];
     let initializedAt, readyAt;
     const context = {
@@ -14,7 +15,9 @@ async function boot(useBuilderReady) {
         performance: { now: () => ++clock },
         getDotnetRuntime: () => ({
             Module: { HEAPU8: { byteLength: 4096 } },
-            setModuleImports: (name, imports) => registrations.push({ name, imports }),
+            setModuleImports: importsAvailable
+                ? (name, imports) => registrations.push({ name, imports })
+                : undefined,
         }),
         Blazor: {
             start: async options => {
@@ -28,6 +31,7 @@ async function boot(useBuilderReady) {
                 callbacks.onRuntimeInitialized();
                 initializedAt = context.dotnet_created;
                 if (useBuilderReady) {
+                    importsAvailable = true;
                     builderReady();
                     readyAt = context.dotnet_created;
                 }
@@ -54,4 +58,15 @@ test('CoreCLR preserves the later dedicated builder-ready timestamp and import r
     assert.ok(readyAt > initializedAt);
     assert.equal(context.dotnet_created, readyAt);
     assert.equal(context.bench_complete, true);
+});
+
+test('CoreCLR waits for builder-ready when the import API is unavailable at runtime initialization', async () => {
+    const { context, registrations, initializedAt, readyAt } = await boot(true, true);
+    assert.equal(initializedAt, undefined);
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].name, 'main.mjs');
+    assert.equal(context.dotnet_created, readyAt);
+    assert.equal(context.bench_complete, true);
+    assert.ok(context.bench_results['time-to-create-dotnet'] > 0);
+    assert.ok(context.bench_results['time-to-reach-managed'] > 0);
 });

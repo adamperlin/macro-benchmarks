@@ -57,8 +57,9 @@ export async function validateMeasurementResults(
     }
 }
 
-async function main(): Promise<void> {
-    const [manifestPath, ...args] = process.argv.slice(2);
+export async function measureManifest(manifestPath: string, args: string[] = []): Promise<{
+    contextPath: string; resultsDir: string; statusPath: string;
+}> {
     if (!manifestPath) throw new Error('Usage: tsx bench/src/scripts/measure-local-runtime.ts <manifest.json> [measure options]');
     const allowed = new Set([
         '--engine', '--profile', '--cold-runs', '--warm-runs', '--walkthrough-runs',
@@ -134,10 +135,12 @@ async function main(): Promise<void> {
         throw error;
     }
     console.log(`Results: ${ctx.resultsDir}`);
+    return { contextPath, resultsDir: ctx.resultsDir, statusPath };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-    main().catch((error: unknown) => {
+    const [manifestPath, ...args] = process.argv.slice(2);
+    measureManifest(manifestPath, args).catch((error: unknown) => {
         console.error(error instanceof Error ? error.message : error);
         process.exitCode = 1;
     });

@@ -458,8 +458,12 @@ export async function publish(options) {
     if (options.measure) {
         const tsx = requireFile(join(repoRoot, 'bench', 'node_modules', 'tsx', 'dist', 'loader.mjs'),
             'Run npm ci --prefix bench, then rerun measurement using the saved manifest.');
+        // Chrome's Unix socket paths can exceed their limit inside the build's long temporary directory.
+        const measureEnv = {
+            ...env, TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP,
+        };
         await runStep(process.execPath, ['--import', tsx, join(repoRoot, 'bench', 'src', 'scripts', 'measure-local-runtime.ts'),
-            manifestPath, ...options.measureArgs], repoRoot, env, join(runDir, 'logs', 'measure.log'));
+            manifestPath, ...options.measureArgs], repoRoot, measureEnv, join(runDir, 'logs', 'measure.log'));
     }
     return manifestPath;
 }
